@@ -1,0 +1,113 @@
+name: Build iPadn Slim (Plan A)
+
+on:
+  push:
+    branches: [main, custom-lite-ui]
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run iOS Simulator unit tests
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: iPadn-iOS
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Rust for NativeInstall (aarch64-apple-ios)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          cargo --version
+
+      - name: Select newest Xcode
+        run: |
+          newest="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$newest" ]; then
+            sudo xcode-select -s "$newest/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
+          mkdir -p build
+
+      - name: Verify project and local SAPRuntime
+        run: |
+          python3 scripts/assemble_runtime.py
+          python3 scripts/verify_project.py
+          node scripts/runtime_smoke_test.cjs
+          swiftc iPadn/Views/DiagnosticRedactor.swift iPadn/Views/PackageOutputPolicy.swift ../tools/tests/fairplay_redaction_checks.swift -o build/fp_redact_check
+          ./build/fp_redact_check
+
+      - name: Build Plan A Slim Unsigned IPA (1 App ID, no MacPKG)
+        env:
+          IPADN_SKIP_MACPKG: '1'
+          IPADN_REQUIRE_MACPKG: '0'
+          IPADN_REQUIRE_NATIVE: '1'
+        run: |
+          set -o pipefail
+          bash scripts/build_unsigned_ipa.sh 2>&1 | tee build/build.log
+          # Strip LiveActivity extension for 1 App ID sideloading
+          python3 scripts/make_lite_ipa.py build/iPadn-unsigned.ipa build/iPadn-slim-unsigned.ipa
+          IPADN_REQUIRE_MACPKG=0 IPADN_REQUIRE_NATIVE=1 python3 scripts/verify_ipa.py --lite build/iPadn-slim-unsigned.ipa
+          shasum -a 256 build/iPadn-slim-unsigned.ipa > build/iPadn-slim-unsigned.ipa.sha256
+          python3 - <<'PY'
+          import json, os, subprocess, plistlib, zipfile
+          from pathlib import Path
+          ipa_path = Path('build/iPadn-slim-unsigned.ipa')
+          with zipfile.ZipFile(ipa_path) as ipa:
+              info = plistlib.loads(ipa.read('Payload/iPadn.app/Info.plist'))
+              tot = sum(i.compress_size for i in ipa.infolist())
+              print(f"=== SLIM IPA SIZE: {ipa_path.stat().st_size / 1024 / 1024:.2f} MB (zip payload {tot / 1024 / 1024:.2f} MB) ===")
+              for item in sorted(ipa.infolist(), key=lambda x: x.compress_size, reverse=True)[:10]:
+                  print(f"  {item.compress_size/1024/1024:6.2f} MB  {item.filename}")
+          Path('build/build-info.json').write_text(json.dumps({
+              'version': info['CFBundleShortVersionString'],
+              'build': info['CFBundleVersion'],
+              'commit': os.environ['GITHUB_SHA'],
+              'run': os.environ['GITHUB_RUN_ID'],
+              'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
+              'minimum_ios': info['MinimumOSVersion'],
+              'signed': False,
+              'variant': 'plan-a-slim-lite',
+              'size_bytes': ipa_path.stat().st_size,
+          }, indent=2) + '\n')
+          PY
+
+      - name: Upload Slim Unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadn-slim-unsigned-ipa
+          path: |
+            iPadn-iOS/build/iPadn-slim-unsigned.ipa
+            iPadn-iOS/build/iPadn-slim-unsigned.ipa.sha256
+            iPadn-iOS/build/build-info.json
+            iPadn-iOS/build/ipa-lite-verification.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadn-build-log
+          path: iPadn-iOS/build/build.log
+          if-no-files-found: ignore
+          retention-days: 7
