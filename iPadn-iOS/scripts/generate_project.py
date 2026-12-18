@@ -41,7 +41,7 @@ def configs(name, base, release_extra=None):
         "DEAD_CODE_STRIPPING": "YES",
         "DEPLOYMENT_POSTPROCESSING": "YES",
         "STRIP_INSTALLED_PRODUCT": "YES",
-        "STRIP_STYLE": "non-global",
+        "STRIP_STYLE": "debugging",
         **(release_extra or {}),
     })
     return add(name + "/ConfigList", "XCConfigurationList", buildConfigurations=[debug, release], defaultConfigurationIsVisible="0", defaultConfigurationName="Release")
